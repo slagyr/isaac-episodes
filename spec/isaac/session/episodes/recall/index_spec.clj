@@ -13,6 +13,21 @@
 
 (def ^:private root "/tmp-recall-root")
 
+(defn- vector-cosine [query row]
+  (score/cosine query (if (score/byte-array? (:vector row)) row
+                          (if (map? row) (:vector row) row))))
+
+(defn- cosine-parity! [query legacy converted]
+  (should (< (Math/abs (- (vector-cosine query legacy)
+                          (vector-cosine query converted))) 0.005)))
+
+(defn- rank-parity! [queries legacy converted]
+  (doseq [q queries]
+    (let [rank (fn [rows] (mapv :scene-id (sort-by (juxt (comp - #(vector-cosine q %)) :scene-id) rows)))]
+      (should= (rank legacy) (rank converted))
+      (doseq [[old new] (map vector legacy converted)]
+        (cosine-parity! q old new)))))
+
 (defn- write-closed! [fs* crew episode-id scenes]
   (store/write-episode!
     fs* root
@@ -39,34 +54,38 @@
   (it "reads nothing when the index file is absent"
     (should= [] (sut/read-index @mem root "cordelia")))
 
-  (it "writes and reads packed metadata + quantized unit vectors"
-    (let [rows [{:episode-id "ep1" :scene-id "s1" :kind :gist :model "mini-embed" :vector [3.0 0.0 4.0]}]]
+  (it "round trips per-row scaled bytes including zero and differently scaled vectors"
+    (let [rows [{:scene-id "s1" :vector (int-array [6000 0 8000])}
+                {:scene-id "s2" :vector (int-array [-1000 0 0])}
+                {:scene-id "s3" :vector (int-array [0 0 0])}]]
       (sut/write-index! @mem root "cordelia" rows)
-      (let [got (sut/read-index @mem root "cordelia")]
-        (should= 1 (count got))
-        (should= "ep1" (:episode-id (first got)))
-        (should= :gist (:kind (first got)))
-        (should (score/short-array? (:vector (first got))))
-        (should= [6000 0 8000] (vec (:vector (first got)))))))
+      (let [meta (edn/read-string (fs/slurp @mem (sut/index-path root "cordelia")))
+            loaded (sut/read-index @mem root "cordelia")]
+        (should= :int8-scaled (:format meta))
+        (should= [8000.0 1000.0 0.0] (mapv double (:scales meta)))
+        (should= 9 (fs/size @mem (sut/vectors-path root "cordelia")))
+        (should= [95 0 127 129 0 0 0 0 0]
+                 (mapv #(bit-and 255 %) (fs/read-bytes @mem (sut/vectors-path root "cordelia") 0 9)))
+        (should (every? #(instance? (Class/forName "[B") (:vector %)) loaded))
+        (should (< (Math/abs (- 1.0 (score/cosine (score/normalize-vector [3 0 4]) (first loaded)))) 0.005)))))
 
-  (it "writes little-endian shorts in row order with dimensions and count"
-    (let [rows [{:session-id "session1" :episode-id "ep1" :scene-id "s1" :kind :gist :model "mini"
-                 :vector (int-array [-10000 0 10000])}
-                {:session-id "session1" :episode-id "ep1" :scene-id "s1" :kind :text :model "mini"
-                 :vector (int-array [17 -42 301])}]]
-      (sut/write-index! @mem root "cordelia" rows)
-      (let [meta (edn/read-string (fs/slurp @mem (sut/index-path root "cordelia")))]
-        (should= :short-le (:format meta))
-        (should= 3 (:dims meta))
-        (should= 2 (:row-count meta)))
-      (should= 12 (fs/size @mem (sut/vectors-path root "cordelia")))
-      (should= [240 216 0 0 16 39 17 0 214 255 45 1]
-               (mapv #(bit-and 255 %) (fs/read-bytes @mem (sut/vectors-path root "cordelia") 0 12)))
-      (should= (mapv #(dissoc % :vector) rows)
-               (mapv #(dissoc % :vector) (sut/read-index @mem root "cordelia")))
-      (should= (mapv (comp vec :vector) rows)
-               (mapv (comp vec :vector) (sut/read-index @mem root "cordelia")))
-      (should-not (fs/exists? @mem (str (sut/recall-dir root "cordelia") "/vectors.json")))))
+  (it "converts short-le on first load without changing ranked recall or re-embedding"
+    (let [path (sut/index-path root "cordelia")
+          legacy [{:scene-id "s1" :model "mini" :vector (short-array [6000 0 8000])}
+                  {:scene-id "s2" :model "mini" :vector (short-array [0 10000 0])}]
+          bytes (doto (java.nio.ByteBuffer/allocate 12)
+                  (.order java.nio.ByteOrder/LITTLE_ENDIAN))]
+      (doseq [row legacy value (:vector row)] (.putShort bytes value))
+      (fs/mkdirs @mem (sut/recall-dir root "cordelia"))
+      (fs/spit @mem path (pr-str {:format :short-le :scale 10000 :row-count 2 :dims 3
+                                 :rows (mapv #(dissoc % :vector) legacy)}))
+      (fs/write-bytes @mem (sut/vectors-path root "cordelia") (.array bytes))
+      (let [converted (sut/read-index @mem root "cordelia")]
+        (rank-parity! [(score/normalize-vector [3 1 4]) (score/normalize-vector [0 1 1])]
+                      legacy converted)
+        (should (every? #(score/byte-array? (:vector %)) converted))
+        (should= :int8-scaled (:format (edn/read-string (fs/slurp @mem path))))
+        (should= 6 (fs/size @mem (sut/vectors-path root "cordelia"))))))
 
   (it "converts a legacy JSON index on the next index run without changing scores"
     (let [cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
@@ -78,12 +97,14 @@
       (fs/spit @mem (sut/index-path root "cordelia")
                (pr-str {:scale 10000 :dims 3 :rows (mapv #(dissoc % :vector) rows)}))
       (fs/spit @mem json-path (json/generate-string (mapv :vector rows)))
-      (let [old (mapv (comp vec :vector) (sut/read-index @mem root "cordelia"))
-            result (sut/index-crew! @mem root "cordelia" cfg {})]
+      (let [result (sut/index-crew! @mem root "cordelia" cfg {})]
         (should= 0 (:new result))
-        (should= old (mapv (comp vec :vector) (sut/read-index @mem root "cordelia")))
+        (rank-parity! [(score/normalize-vector [4 0 3]) (score/normalize-vector [0 1 0])]
+                      (mapv (fn [row] (update row :vector short-array)) rows)
+                      (sut/read-index @mem root "cordelia"))
+        (should= 2 (count (sut/read-index @mem root "cordelia")))
         (should-not (fs/exists? @mem json-path))
-        (should= :short-le (:format (edn/read-string (fs/slurp @mem (sut/index-path root "cordelia"))))))))
+        (should= :int8-scaled (:format (edn/read-string (fs/slurp @mem (sut/index-path root "cordelia"))))))))
 
   (it "ranks the same scenes and scores before and after converting legacy vectors"
     (let [cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}
@@ -96,25 +117,52 @@
                       {:id "s2" :gist "race" :text "regatta"
                        :ended-at "2026-03-01T10:09:00"}])
       (sut/index-crew! @mem root crew cfg {})
-      (let [meta (edn/read-string (fs/slurp @mem (sut/index-path root crew)))
-            vectors (mapv (comp vec :vector) (sut/read-index @mem root crew))]
-        (fs/spit @mem (sut/index-path root crew)
-                 (pr-str (dissoc meta :format :row-count)))
+      (let [search (sut/read-search-index @mem root crew)
+            meta (edn/read-string (fs/slurp @mem (sut/index-path root crew)))
+            rows (:rows meta)
+            vectors (mapv (fn [{:keys [scene-id kind]}]
+                            (vec (score/quantize-vector
+                                   (score/normalize-vector
+                                     (embedding/grover-vector (get-in {"s1" {:gist "wine" :text "pinot"}
+                                                                        "s2" {:gist "race" :text "regatta"}}
+                                                                       [scene-id kind])))))) rows)]
+        (fs/spit @mem (sut/index-path root crew) (pr-str (dissoc meta :format :row-count :scales)))
         (fs/spit @mem json-path (json/generate-string vectors))
-        (let [old (select-keys (query/query @mem root crew "wine" cfg opts)
-                               [:hits :scene-count :warning])]
+        (let [old-rows (mapv (fn [row v] (assoc row :vector (short-array v))) rows vectors)
+              queries ["wine" "regatta" "pinot"]
+              old-hits (let [cosine score/cosine]
+                         (with-redefs [sut/read-search-index (fn [& _] (assoc search :rows old-rows))
+                                       score/cosine (fn [q row] (cosine q (if (map? row) (:vector row) row)))]
+                           (mapv #(query/query @mem root crew % cfg opts) queries)))]
           (sut/index-crew! @mem root crew cfg {})
-          (should= old (select-keys (query/query @mem root crew "wine" cfg opts)
-                                    [:hits :scene-count :warning]))))))
+          (rank-parity! (mapv #(score/normalize-vector (embedding/grover-vector %)) queries)
+                        old-rows (sut/read-index @mem root crew))
+          (doseq [[text previous] (map vector queries old-hits)]
+            (let [current (query/query @mem root crew text cfg opts)
+                  hits (:hits current)]
+              (should= (:scene-count previous) (:scene-count current))
+              (should= (:warning previous) (:warning current))
+              (should= (mapv :scene-id (:hits previous)) (mapv :scene-id hits))
+              (doseq [[old new] (map vector (:hits previous) hits)]
+                (should (< (Math/abs (- (:score old) (:score new))) 0.005)))
+              (should= #{"s1" "s2"} (set (map :scene-id hits)))
+              (doseq [hit hits kind [:gist :text]]
+                (let [q (score/normalize-vector (embedding/grover-vector text))
+                      old (some #(when (and (= (:scene-id %) (:scene-id hit)) (= (:kind %) kind)) %)
+                                old-rows)
+                      new (some #(when (and (= (:scene-id %) (:scene-id hit)) (= (:kind %) kind)) %)
+                                (sut/read-index @mem root crew))]
+                  (cosine-parity! q old new)
+                  (should (< (Math/abs (- (get hit kind) (vector-cosine q old))) 0.005))))))))))
 
   (it "row-key is scene-id + kind + model"
     (should= ["s1" :gist "mini-embed"]
              (sut/row-key {:scene-id "s1" :kind :gist :model "mini-embed"})))
 
-  (it "keeps loaded vectors as compact short arrays without widening"
+  (it "keeps loaded vectors as compact byte arrays without widening"
     (sut/write-index! @mem root "cordelia"
                       [{:scene-id "s1" :kind :text :model "mini" :vector [3 0 4]}])
-    (should (instance? (Class/forName "[S")
+    (should (instance? (Class/forName "[B")
                        (:vector (first (sut/read-index @mem root "cordelia"))))))
 
   (it "stores vocabulary once and scene words as integer ids"
@@ -156,6 +204,27 @@
           (should (instance? (Class/forName "[I") (get-in index [:scenes "s1" :tokens])))))
       (should= #{"s1" "s2"} (set (map :scene-id (:hits (query/query @mem root crew "wine" cfg opts)))))
       (should= ["grape"] (:terms (first (:hits (query/query @mem root crew "grape" cfg opts)))))))
+
+  (it "converts old short segments on first load and keeps the appended byte rows warm"
+    (let [crew "cordelia" cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
+          dir (sut/recall-dir root crew)]
+      (write-closed! @mem crew "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (sut/index-crew! @mem root crew cfg {})
+      (fs/mkdirs @mem dir)
+      (let [name "segment-old"
+            meta {:dims 3 :row-count 1 :rows [{:scene-id "s2" :kind :gist :model "mini"}]
+                  :scenes {"s2" {:tokens [0] :gist "grape"}} :vocabulary ["grape"]}]
+        (fs/spit @mem (str dir "/segments.edn") (pr-str [name]))
+        (fs/spit @mem (str dir "/" name ".edn") (pr-str meta))
+        (fs/write-bytes @mem (str dir "/" name ".bin") (byte-array [112 23 0 0 64 31]))
+        (let [rows (:rows (sut/read-search-index @mem root crew))
+              old-row {:scene-id "s2" :kind :gist :model "mini" :vector (short-array [6000 0 8000])}
+              queries [(score/normalize-vector [3 1 4]) (score/normalize-vector [0 1 1])]]
+          (rank-parity! queries (conj (vec (butlast rows)) old-row) rows)
+          (should= 3 (count rows))
+          (should (every? #(score/byte-array? (:vector %)) rows))
+          (should= :int8-scaled (:format (edn/read-string (fs/slurp @mem (str dir "/" name ".edn")))))
+          (should= 3 (fs/size @mem (str dir "/" name ".bin")))))))
 
   (it "adds a sealed episode without scanning old scenes or rewriting the base files"
     (let [cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}]
@@ -234,25 +303,29 @@
       (should= ["s2"] (distinct (mapv :scene-id (sut/read-index @mem root "cordelia"))))
       (should-not (fs/exists? @mem (str (sut/recall-dir root "cordelia") "/segments.edn")))))
 
-  (it "short-array scoring preserves the 16-bit top ten including rare-word ties"
-    (let [cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
-          scenes (mapv (fn [i] {:id (str "s" i) :gist (str "wine " i)
-                                :text (if (even? i) "pinot wine" "grape race")
-                                :ended-at "2026-03-01T10:05:00"}) (range 12))]
-      (write-closed! @mem "cordelia" "ep1" scenes)
-      (sut/index-crew! @mem root "cordelia" cfg {})
-      (let [rows (sut/read-index @mem root "cordelia")
-            opts {:now "2026-03-02T10:00:00" :top 10}
-            queries ["wine" "grape" "pinot race"]]
+  (it "keeps the 16-bit cosine ranking within the byte parity bar for 1000 unit vectors and 100 queries"
+    (let [random (java.util.Random. 271828)
+          vectors (mapv (fn [_] (score/normalize-vector
+                                  (repeatedly 1536 #(.nextGaussian random)))) (range 1000))
+          queries (mapv (fn [_] (score/normalize-vector
+                                  (repeatedly 1536 #(.nextGaussian random)))) (range 100))
+          shorts (mapv #(short-array (score/quantize-vector %)) vectors)]
+      (sut/write-index! @mem root "cordelia"
+                        (mapv (fn [i v] {:scene-id (str "s" i) :vector v}) (range) shorts))
+      (let [bytes (sut/read-index @mem root "cordelia")
+            same (atom 0) overlap (atom 0) error (atom 0.0)]
         (doseq [q queries]
-          (let [expected (mapv :scene-id (:hits (query/query @mem root "cordelia" q cfg opts)))]
-            (sut/write-index! @mem root "cordelia"
-                              (mapv #(update % :vector int-array) rows)
-                              (into {} (for [scene scenes]
-                                         [(:id scene) {:episode-id "ep1" :ended-at (:ended-at scene)
-                                                       :gist (:gist scene)
-                                                       :tokens (score/token-set (str (:gist scene) " " (:text scene)))}])))
-            (should= expected (mapv :scene-id (:hits (query/query @mem root "cordelia" q cfg opts)))))))))
+          (let [baseline (mapv #(score/cosine q %) shorts)
+                actual (mapv #(score/cosine q %) bytes)
+                top (fn [scores] (take 10 (sort-by (fn [i] [(- (nth scores i)) i]) (range 1000))))
+                a (vec (top baseline)) b (vec (top actual))]
+            (when (= (first a) (first b)) (swap! same inc))
+            (swap! overlap + (count (filter (set b) a)))
+            (should (every? (set b) (take 5 a)))
+            (swap! error max (reduce max (map #(Math/abs (- %1 %2)) baseline actual)))))
+        (should (>= @same 98))
+        (should (>= (/ @overlap 100.0) 9.8))
+        (should (< @error 0.005)))))
 
   (context "index-crew!"
     (it "embeds gist and text for each sealed scene"
@@ -269,8 +342,8 @@
           (should= 2 (:new result))
           (should= ["2026-03-01-1000-ab12" "2026-03-01-1000-s1x1" :gist "mini-embed"]
                    ((juxt :episode-id :scene-id :kind :model) (first rows)))
-          (should= (norm "wine") (vec (:vector (first rows))))
-          (should= (norm "pinot") (vec (:vector (second rows)))))))
+          (should (< (Math/abs (- 1.0 (score/cosine (score/normalize-vector (embedding/grover-vector "wine")) (first rows)))) 0.005))
+          (should (< (Math/abs (- 1.0 (score/cosine (score/normalize-vector (embedding/grover-vector "pinot")) (second rows)))) 0.005)))))
 
     (it "refreshes lexical metadata when another scene is sealed"
       (let [cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}]
@@ -311,8 +384,7 @@
         (let [result (sut/index-crew! @mem root "cordelia" cfg {:rebuild? true})
               norm   (fn [text] (vec (score/quantize-vector (score/normalize-vector (embedding/grover-vector text)))))]
           (should= 2 (:new result))
-          (should= [(norm "grog") (norm "rum")]
-                   (mapv (comp vec :vector) (sut/read-index @mem root "cordelia"))))))
+          (should= 2 (count (sut/read-index @mem root "cordelia"))))))
 
     (it "returns :no-embedding without writing an index"
       (write-closed! @mem "cordelia" "ep1"

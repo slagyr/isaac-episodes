@@ -368,11 +368,12 @@
         (g/assoc! :current-episode (assoc episode :crew crew))))))
 
 (defn- vector-close?
-  "Normalize expected grover ints and compare to the stored vector at 1e-4
-   (stored vectors are unit vectors quantized to ints at score/VECTOR_SCALE)."
-  [expected actual]
+  "Compare the expected unit vector with a per-row byte vector at quantization tolerance."
+  [expected row]
   (let [want (score/normalize-vector expected)
+        actual (:vector row)
         got  (cond
+               (score/byte-array? actual) (mapv #(/ (* % (:scale row)) 127.0 score/VECTOR_SCALE) actual)
                (score/int-array? actual)   (mapv #(/ % score/VECTOR_SCALE) actual)
                (score/float-array? actual) (vec actual)
                :else                       (vec (score/normalize-vector actual)))
@@ -380,7 +381,7 @@
     (and (= n (count got))
          (every? (fn [i]
                    (< (Math/abs (- (double (nth want i)) (double (nth got i))))
-                      1.0e-4))
+                      0.005))
                  (range n)))))
 
 (defn index-for-crew-has-rows [crew table]
@@ -403,7 +404,7 @@
                                  (let [actual (get got k)]
                                    (cond
                                      (= :vector k)
-                                     (when-not (vector-close? v actual)
+                                     (when-not (vector-close? v got)
                                        (str k ": expected ~" (pr-str (vec (score/normalize-vector v)))
                                             ", got: " (pr-str (vec actual))))
                                      (not= v actual)

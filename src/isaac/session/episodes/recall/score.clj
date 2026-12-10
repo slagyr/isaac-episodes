@@ -19,6 +19,8 @@
    core fns; the scale divides out once per dot."
   10000.0)
 
+(defn byte-array? [v] (instance? (Class/forName "[B") v))
+
 (defn short-array? [v] (instance? (Class/forName "[S") v))
 
 (defn int-array?
@@ -73,6 +75,14 @@
    reduce to a scaled dot; generic seqs get the full normalized form.
    Empty/zero vectors → 0.0."
   [a b]
+  (if (or (and (map? a) (byte-array? (:vector a)))
+          (and (map? b) (byte-array? (:vector b))))
+    (let [row (if (map? a) a b)
+          query (if (map? a) b a)
+          norm (:norm row)
+          d (if (or (nil? norm) (zero? norm)) 0.0
+                (/ (dot query (:vector row)) norm))]
+      (max -1.0 (min 1.0 d)))
   (if (or (float-array? a) (int-array? a) (short-array? a) (float-array? b) (int-array? b) (short-array? b))
     (let [d (/ (dot a b) (* (unit-scale a) (unit-scale b)))]
       (cond
@@ -89,7 +99,7 @@
               nb  (Math/sqrt (reduce + 0.0 (map #(* % %) b)))]
           (if (or (zero? na) (zero? nb))
             0.0
-            (/ dot (* na nb))))))))
+            (/ dot (* na nb)))))))))
 
 (defn recency
   "Additive recency channel: 0.5^(age-days / half-life). Age 0 → 1.0."

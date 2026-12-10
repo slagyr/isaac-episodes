@@ -25,33 +25,41 @@
 (defn- json-path [root crew]
   (str (recall-dir root crew) "/vectors.json"))
 
-(defn- encode-vectors [rows dims]
-  (let [buffer (doto (ByteBuffer/allocate (* 2 dims (count rows)))
-                 (.order ByteOrder/LITTLE_ENDIAN))
-        shorts (.asShortBuffer buffer)]
-    (doseq [row rows]
-      (.put shorts (short-array (map short (:vector row)))))
-    (.array buffer)))
+(defn- byte-row [v]
+  (let [values (mapv double v)
+        scale (reduce max 0.0 (map #(Math/abs %) values))
+        bytes (byte-array (map #(byte (long (Math/round (* 127.0 (/ % (if (zero? scale) 1.0 scale)))))) values))
+        norm (float (Math/sqrt (reduce + 0.0 (map #(* % %) bytes))))]
+    {:vector bytes :scale scale :norm norm}))
 
-(defn- decode-vectors [bytes dims row-count]
-  (when (and bytes (or (pos? dims) (zero? row-count))
-             (= (alength ^bytes bytes) (* 2 dims row-count)))
-    (let [shorts (.asShortBuffer (doto (ByteBuffer/wrap bytes)
-                                   (.order ByteOrder/LITTLE_ENDIAN)))
-          data (short-array (* dims row-count))]
-      (.get shorts data)
-      (mapv (fn [i]
-              (java.util.Arrays/copyOfRange data (* i dims) (* (inc i) dims)))
-            (range row-count)))))
+(defn- encode-vectors [rows dims]
+  (let [bytes (byte-array (* dims (count rows)))]
+    (doseq [[i row] (map-indexed vector rows)]
+      (System/arraycopy ^bytes (:vector row) 0 bytes (* i dims) dims))
+    bytes))
+
+(defn- decode-vectors [bytes dims row-count format]
+  (let [width (if (= :int8-scaled format) 1 2)]
+    (when (and bytes (or (pos? dims) (zero? row-count))
+               (= (alength ^bytes bytes) (* width dims row-count)))
+      (if (= :int8-scaled format)
+        (mapv (fn [i] (java.util.Arrays/copyOfRange ^bytes bytes (* i dims) (* (inc i) dims)))
+              (range row-count))
+        (let [shorts (.asShortBuffer (doto (ByteBuffer/wrap bytes) (.order ByteOrder/LITTLE_ENDIAN)))
+              data (short-array (* dims row-count))]
+          (.get shorts data)
+          (mapv (fn [i] (java.util.Arrays/copyOfRange data (* i dims) (* (inc i) dims)))
+                (range row-count)))))))
 
 (defn- read-vectors [fs* root crew meta]
   (let [rows (count (:rows meta))]
-    (if (= :short-le (:format meta))
+    (if (#{:short-le :int8-scaled} (:format meta))
       (when (and (= rows (:row-count meta))
+                 (= rows (count (if (= :int8-scaled (:format meta)) (:scales meta) (:rows meta))))
                  (fs/exists? fs* (vectors-path root crew)))
         (decode-vectors (fs/read-bytes fs* (vectors-path root crew) 0
                                        (fs/size fs* (vectors-path root crew)))
-                        (:dims meta) rows))
+                        (:dims meta) rows (:format meta)))
       (when (and (:scale meta) (fs/exists? fs* (json-path root crew)))
         (try
           (let [vectors (mapv int-array (json/parse-string (fs/slurp fs* (json-path root crew))))]
@@ -59,11 +67,21 @@
                        (every? #(= (:dims meta) (count %)) vectors)) vectors))
           (catch Exception _ nil))))))
 
+(defn- byte-rows [meta vecs]
+  (mapv (fn [row v scale]
+          (let [packed (if (= :int8-scaled (:format meta))
+                         {:vector v :scale scale
+                          :norm (float (Math/sqrt (reduce + 0.0 (map #(* % %) v))))}
+                         (byte-row v))]
+            (merge row packed)))
+        (:rows meta) vecs
+        (if (= :int8-scaled (:format meta)) (:scales meta) (repeat nil))))
+
 (defn- ->packed
   "Coerce a row vector to quantized ints (idempotent for int arrays)."
   [v]
   (cond
-    (or (score/int-array? v) (score/short-array? v)) v
+    (or (score/int-array? v) (score/short-array? v) (score/byte-array? v)) v
     (score/float-array? v) (score/quantize-vector v)
     :else                  (score/quantize-vector (score/normalize-vector v))))
 
@@ -133,14 +151,17 @@
   ([fs* root crew rows] (write-index! fs* root crew rows nil))
   ([fs* root crew rows scenes]
   (let [packed    (mapv (fn [row]
-                          (assoc row :vector (->packed (:vector row))))
+                          (merge row (if (and (score/byte-array? (:vector row)) (:scale row) (:norm row))
+                                       (select-keys row [:vector :scale :norm])
+                                       (byte-row (->packed (:vector row))))))
                         rows)
         dims      (if (seq packed)
                     (count (:vector (first packed)))
                     0)
         model     (or (:model (last packed)) "")
         words     (when scenes (pack-words scenes))
-        meta      {:format :short-le
+        meta      {:format :int8-scaled
+                   :scales (mapv :scale packed)
                    :row-count (count packed)
                    :dims  dims
                    :model model
@@ -174,8 +195,14 @@
     (let [meta (edn/read-string (fs/slurp fs* (index-path root crew)))
           vecs (read-vectors fs* root crew meta)]
       (when (and (:scale meta) vecs)
-        (assoc (unpack-words meta)
-               :rows (mapv (fn [row v] (assoc row :vector v)) (:rows meta) vecs))))))
+        (when (not= :int8-scaled (:format meta))
+          (let [rows (byte-rows meta vecs)]
+            (fs/write-bytes fs* (vectors-path root crew) (encode-vectors rows (:dims meta)))
+            (fs/spit fs* (index-path root crew)
+                     (impl/write-edn (assoc meta :format :int8-scaled :row-count (count rows)
+                                            :scales (mapv :scale rows))))
+            (when (fs/exists? fs* (json-path root crew)) (fs/delete fs* (json-path root crew)))))
+        (assoc (unpack-words meta) :rows (byte-rows meta vecs))))))
 
 (defn- segments [fs* root crew]
   (when (fs/exists? fs* (manifest-path root crew))
@@ -186,10 +213,17 @@
         additions (mapv (fn [name]
                           (let [meta (edn/read-string (fs/slurp fs* (str (recall-dir root crew) "/" name ".edn")))
                                 bytes (fs/read-bytes fs* (str (recall-dir root crew) "/" name ".bin")
-                                                     0 (* 2 (:dims meta) (:row-count meta)))
-                                vecs (decode-vectors bytes (:dims meta) (:row-count meta))]
+                                                     0 (fs/size fs* (str (recall-dir root crew) "/" name ".bin")))
+                                vecs (decode-vectors bytes (:dims meta) (:row-count meta) (or (:format meta) :short-le))]
                             (when vecs
-                              {:rows (mapv (fn [row v] (assoc row :vector v)) (:rows meta) vecs)
+                              (when (not= :int8-scaled (:format meta))
+                                (let [rows (byte-rows meta vecs)]
+                                  (fs/write-bytes fs* (str (recall-dir root crew) "/" name ".bin")
+                                                  (encode-vectors rows (:dims meta)))
+                                  (fs/spit fs* (str (recall-dir root crew) "/" name ".edn")
+                                           (impl/write-edn (assoc meta :format :int8-scaled
+                                                                  :scales (mapv :scale rows))))))
+                              {:rows (byte-rows meta vecs)
                                :scenes (into {} (map (fn [[id scene]]
                                                        [id (update scene :tokens
                                                                    #(set (map (:vocabulary meta) %)))])
@@ -219,7 +253,7 @@
         value))))
 
 (defn read-index
-  "Packed rows with short or legacy int vectors, or [] when absent or unreadable."
+  "Packed rows with byte vectors, or [] when absent or unreadable."
   [fs* root crew]
   (or (:rows (load-search-index fs* root crew)) []))
 
@@ -293,7 +327,7 @@
                 (write-index! fs* root crew [] {}))
             _ (when (and (seq needed) (nil? current))
                 (read-search-index fs* root crew))
-            fresh (mapv (fn [row v] (assoc (dissoc row :text) :vector (short-array (->packed (score/normalize-vector v)))))
+            fresh (mapv (fn [row v] (merge (dissoc row :text) (byte-row (->packed (score/normalize-vector v)))))
                         needed vectors)]
         (when (seq fresh)
           (let [name (str "segment-" (UUID/randomUUID))
@@ -305,7 +339,8 @@
                                                     :gist (:gist scene)
                                                     :tokens (score/token-set (str (:gist scene) " " (:text scene)))}]))
                 words (pack-words scene-data)
-                meta {:dims dims :row-count (count fresh) :rows (mapv #(dissoc % :vector) fresh)
+                meta {:format :int8-scaled :scales (mapv :scale fresh)
+                      :dims dims :row-count (count fresh) :rows (mapv #(dissoc % :vector :scale :norm) fresh)
                       :scenes (:scenes words) :vocabulary (:vocabulary words)}
                 manifest (manifest-path root crew)
                 next-segments (conj (vec (or (segments fs* root crew) [])) name)]
