@@ -1,20 +1,15 @@
 (ns isaac.session.episodes.recall.index
-  "Per-crew retrieval index: <root>/sessions/<crew>/recall/index.edn + vectors.json.
-
-   Metadata {:dims :model :scale :rows [...] :scenes {...} :df {...}}.
-   Row order = vectors.json order. Vectors are unit-normalized then
-   quantized to ints at score/VECTOR_SCALE — JSON ints load through
-   compiled cheshire + int-array coercion (~100ms at corpus scale; every
-   byte-level or per-element alternative measured seconds in bb).
-   Legacy index.ednl / vectors.bin are ignored. Derived — always rebuildable."
+  "Per-crew retrieval index with little-endian 16-bit vectors and legacy JSON reads."
   (:require
     [cheshire.core :as json]
     [clojure.edn :as edn]
     [isaac.session.episodes.store :as store]
     [isaac.foundation.fs :as fs]
+    [isaac.foundation.logger :as log]
     [isaac.session.episodes.recall.embedding :as embedding]
     [isaac.session.episodes.recall.score :as score]
-    [isaac.agent.session.store.impl-common :as impl]))
+    [isaac.agent.session.store.impl-common :as impl])
+  (:import (java.nio ByteBuffer ByteOrder)))
 
 (defn recall-dir [root crew]
   (str (impl/crew-sessions-dir root crew) "/recall"))
@@ -23,14 +18,44 @@
   (str (recall-dir root crew) "/index.edn"))
 
 (defn vectors-path [root crew]
+  (str (recall-dir root crew) "/vectors.bin"))
+
+(defn- json-path [root crew]
   (str (recall-dir root crew) "/vectors.json"))
 
-(defn vectors-raw
-  "Raw vectors.json contents, or nil when absent."
-  [fs* root crew]
-  (let [path (vectors-path root crew)]
-    (when (fs/exists? fs* path)
-      (fs/slurp fs* path))))
+(defn- encode-vectors [rows dims]
+  (let [buffer (doto (ByteBuffer/allocate (* 2 dims (count rows)))
+                 (.order ByteOrder/LITTLE_ENDIAN))
+        shorts (.asShortBuffer buffer)]
+    (doseq [row rows]
+      (.put shorts (short-array (map short (:vector row)))))
+    (.array buffer)))
+
+(defn- decode-vectors [bytes dims row-count]
+  (when (and bytes (or (pos? dims) (zero? row-count))
+             (= (alength ^bytes bytes) (* 2 dims row-count)))
+    (let [shorts (.asShortBuffer (doto (ByteBuffer/wrap bytes)
+                                   (.order ByteOrder/LITTLE_ENDIAN)))
+          data (short-array (* dims row-count))]
+      (.get shorts data)
+      (mapv (fn [i]
+              (int-array (map int (java.util.Arrays/copyOfRange data (* i dims) (* (inc i) dims)))))
+            (range row-count)))))
+
+(defn- read-vectors [fs* root crew meta]
+  (let [rows (count (:rows meta))]
+    (if (= :short-le (:format meta))
+      (when (and (= rows (:row-count meta))
+                 (fs/exists? fs* (vectors-path root crew)))
+        (decode-vectors (fs/read-bytes fs* (vectors-path root crew) 0
+                                       (fs/size fs* (vectors-path root crew)))
+                        (:dims meta) rows))
+      (when (and (:scale meta) (fs/exists? fs* (json-path root crew)))
+        (try
+          (let [vectors (mapv int-array (json/parse-string (fs/slurp fs* (json-path root crew))))]
+            (when (and (= rows (count vectors))
+                       (every? #(= (:dims meta) (count %)) vectors)) vectors))
+          (catch Exception _ nil))))))
 
 (defn- ->packed
   "Coerce a row vector to quantized ints (idempotent for int arrays)."
@@ -43,7 +68,7 @@
 (defonce ^:private search-cache (atom {}))
 
 (defn write-index!
-  "Overwrite packed index.edn + vectors.json. Vectors unit-normalized and
+  "Overwrite packed index.edn + vectors.bin. Vectors unit-normalized and
    quantized at write."
   ([fs* root crew rows] (write-index! fs* root crew rows nil))
   ([fs* root crew rows scenes]
@@ -54,7 +79,9 @@
                     (count (:vector (first packed)))
                     0)
         model     (or (:model (last packed)) "")
-        meta      {:dims  dims
+        meta      {:format :short-le
+                   :row-count (count packed)
+                   :dims  dims
                    :model model
                    :scale (long score/VECTOR_SCALE)
                    :scenes scenes
@@ -64,55 +91,42 @@
         meta-path (index-path root crew)
         vec-path  (vectors-path root crew)]
     (fs/mkdirs fs* (or (fs/parent meta-path) "/"))
+    (fs/write-bytes fs* vec-path (encode-vectors packed dims))
     (fs/spit fs* meta-path (impl/write-edn meta))
-    (fs/spit fs* vec-path (json/generate-string (mapv (comp vec seq :vector) packed)))
+    (when (fs/exists? fs* (json-path root crew))
+      (fs/delete fs* (json-path root crew)))
     (swap! search-cache dissoc [fs* root crew])
     packed)))
 
 (defn- index-stamp [fs* path]
   [(fs/modified fs* path) (fs/size fs* path)])
 
+(defn- load-index [fs* root crew]
+  (when (fs/exists? fs* (index-path root crew))
+    (let [meta (edn/read-string (fs/slurp fs* (index-path root crew)))
+          vecs (read-vectors fs* root crew meta)]
+      (when (and (:scale meta) vecs)
+        {:rows (mapv (fn [row v] (assoc row :vector v)) (:rows meta) vecs)
+         :scenes (:scenes meta) :df (:df meta)}))))
+
 (defn read-search-index
-  "Read the lexical and vector index once per crew, until either file changes."
+  "Read lexical and vector index once per crew, until either file changes."
   [fs* root crew]
   (let [meta-path (index-path root crew)
-        vec-path (vectors-path root crew)
         key [fs* root crew]
-        stamp [(index-stamp fs* meta-path) (index-stamp fs* vec-path)]]
+        stamp [(index-stamp fs* meta-path)
+               (index-stamp fs* (vectors-path root crew))
+               (index-stamp fs* (json-path root crew))]]
     (if (= stamp (get-in @search-cache [key :stamp]))
       (get-in @search-cache [key :value])
-      (let [meta (when (fs/exists? fs* meta-path)
-                   (edn/read-string (fs/slurp fs* meta-path)))
-            raw (vectors-raw fs* root crew)
-            vecs (when raw
-                   (try (mapv int-array (json/parse-string raw))
-                        (catch Exception _ nil)))
-            rows (vec (:rows meta))
-            value (when (and (:scale meta) vecs (= (count rows) (count vecs)))
-                    {:rows (mapv (fn [row v] (assoc row :vector v)) rows vecs)
-                     :scenes (:scenes meta) :df (:df meta)})]
+      (let [value (load-index fs* root crew)]
         (swap! search-cache assoc key {:stamp stamp :value value})
         value))))
 
 (defn read-index
-  "Packed rows with :vector as a primitive int array, or [] when absent
-   or unreadable (row/vector count mismatch, missing :scale — treated as
-   no index so `episodes index` re-embeds). Legacy formats are ignored."
+  "Packed rows with primitive int vectors, or [] when absent or unreadable."
   [fs* root crew]
-  (let [path (index-path root crew)]
-    (if-not (fs/exists? fs* path)
-      []
-      (let [meta (edn/read-string (or (fs/slurp fs* path) "{}"))
-            rows (vec (or (:rows meta) []))
-            raw  (vectors-raw fs* root crew)
-            vecs (when raw
-                   (try (mapv int-array (json/parse-string raw))
-                        (catch Exception _ nil)))]
-        (if (or (nil? (:scale meta))
-                (nil? vecs)
-                (not= (count rows) (count vecs)))
-          []
-          (mapv (fn [row v] (assoc row :vector v)) rows vecs))))))
+  (or (:rows (load-index fs* root crew)) []))
 
 (defn row-key [row]
   [(:scene-id row) (:kind row) (:model row)])
@@ -130,9 +144,13 @@
   [fs* root crew]
   (mapcat (fn [ep]
             (let [eid (:id ep)
-                  sid (or (:session-id ep) (:thread ep))]
+                  sid (:session-id ep)
+                  backing (or sid (:migrated-from ep) (when (:thread ep) eid))
+                  legacy-backing (when (and (:thread ep) (not= sid eid)) eid)]
               (map (fn [scene]
-                     {:session-id sid :episode-id eid :scene scene})
+                     {:session-id (or sid (:thread ep)) :backing-session backing
+                      :legacy-backing legacy-backing
+                      :episode-id eid :scene scene})
                    (store/list-scenes fs* root crew eid))))
           (store/list-episodes fs* root crew)))
 
@@ -170,8 +188,17 @@
       embedder-result
       (let [model    (or (configured-model cfg) "")
             existing (if rebuild? [] (read-index fs* root crew))
-            keyed    (into {} (map (juxt row-key identity) existing))
-            pairs    (list-closed-scenes fs* root crew)
+            pairs    (->> (list-closed-scenes fs* root crew)
+                          (filter :scene)
+                          (filter (fn [{:keys [backing-session legacy-backing]}]
+                                    (or (nil? backing-session)
+                                        (fs/exists? fs* (impl/session-edn-for root backing-session crew fs*))
+                                        (and legacy-backing
+                                             (fs/exists? fs* (impl/session-edn-for root legacy-backing crew fs*)))))))
+            valid?   (set (map (fn [{:keys [episode-id scene]}] [episode-id (:id scene)]) pairs))
+            kept-existing (filterv #(contains? valid? [(:episode-id %) (:scene-id %)]) existing)
+            dropped  (- (count existing) (count kept-existing))
+            keyed    (into {} (map (juxt row-key identity) kept-existing))
             skipped-routine (count (filter #(true? (get-in % [:scene :routine])) pairs))
             indexable (remove #(true? (get-in % [:scene :routine])) pairs)
             needed   (for [{:keys [session-id episode-id scene]} indexable
@@ -194,8 +221,10 @@
                                   (assoc :vector (score/normalize-vector v))))
                             needed
                             (or vectors []))
-                kept  (if rebuild? [] existing)
+                kept  kept-existing
                 rows  (vec (concat kept fresh))]
+            (when (fs/exists? fs* (json-path root crew))
+              (log/warn :recall/legacy-vectors-converted :crew crew))
             (when (or rebuild? (seq fresh) (seq existing) (pos? skipped-routine))
               (write-index! fs* root crew rows
                             (into {} (map (fn [{:keys [episode-id scene]}]
@@ -205,6 +234,8 @@
                                               :gist (:gist scene)
                                               :tokens (score/token-set (str (:gist scene) " " (:text scene)))}])
                                           pairs))))
+            (when (pos? dropped) (log/info :recall/rows-dropped :crew crew :count dropped))
             {:new (count fresh)
+             :dropped dropped
              :skipped-routine skipped-routine
              :rows rows}))))))

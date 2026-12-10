@@ -10,6 +10,11 @@
     [isaac.foundation.nexus :as nexus]
     [speclj.core :refer :all]))
 
+(describe "isaac.session.episodes.cli index"
+  (it "reports four stale rows removed during indexing"
+    (should= "0 new rows, 4 dropped rows"
+             (#'sut/format-index-summary {:new 0 :dropped 4}))))
+
 (describe "isaac.session.episodes.cli close"
 
   (it "reports closed, deleted, and failed outcomes instead of a bare closed 0"

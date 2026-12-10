@@ -88,11 +88,12 @@
 
 (defn- format-index-summary [result]
   (let [n (or (:new result) 0)
+        dropped (or (:dropped result) 0)
         skipped (or (:skipped-routine result) 0)]
-    (if (pos? skipped)
-      (str n " new rows, " skipped " routine scene"
-           (when (not= 1 skipped) "s") " skipped")
-      (str n " new rows"))))
+    (str n " new rows"
+         (when (pos? dropped) (str ", " dropped " dropped rows"))
+         (when (pos? skipped)
+           (str ", " skipped " routine scene" (when (not= 1 skipped) "s") " skipped")))))
 
 (defn- default-crew [cfg]
   (config-defaults/crew-id cfg))

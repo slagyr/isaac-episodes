@@ -149,7 +149,7 @@
           (fs/spit @mem (index/index-path root "cordelia")
                    (original @mem (index/index-path root "cordelia")))
           (sut/query @mem root "cordelia" "wine" cfg {})
-          (should= (+ 2 first-reads) @reads)))))
+          (should= (inc first-reads) @reads)))))
 
   (it "tells operators to rebuild an index without lexical data"
     (write-closed! @mem "cordelia" "ep1"
