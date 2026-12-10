@@ -1,7 +1,7 @@
 (ns isaac.session.episodes.recall.index
   "Per-crew retrieval index: <root>/sessions/<crew>/recall/index.edn + vectors.json.
 
-   Metadata {:dims :model :scale :rows [{:session-id :episode-id :scene-id :kind :model} ...]}.
+   Metadata {:dims :model :scale :rows [...] :scenes {...} :df {...}}.
    Row order = vectors.json order. Vectors are unit-normalized then
    quantized to ints at score/VECTOR_SCALE — JSON ints load through
    compiled cheshire + int-array coercion (~100ms at corpus scale; every
@@ -40,10 +40,13 @@
     (score/float-array? v) (score/quantize-vector v)
     :else                  (score/quantize-vector (score/normalize-vector v))))
 
+(defonce ^:private search-cache (atom {}))
+
 (defn write-index!
   "Overwrite packed index.edn + vectors.json. Vectors unit-normalized and
    quantized at write."
-  [fs* root crew rows]
+  ([fs* root crew rows] (write-index! fs* root crew rows nil))
+  ([fs* root crew rows scenes]
   (let [packed    (mapv (fn [row]
                           (assoc row :vector (->packed (:vector row))))
                         rows)
@@ -54,6 +57,8 @@
         meta      {:dims  dims
                    :model model
                    :scale (long score/VECTOR_SCALE)
+                   :scenes scenes
+                   :df    (when scenes (frequencies (mapcat :tokens (vals scenes))))
                    :rows  (mapv #(select-keys % [:session-id :episode-id :scene-id :kind :model])
                                 packed)}
         meta-path (index-path root crew)
@@ -61,7 +66,33 @@
     (fs/mkdirs fs* (or (fs/parent meta-path) "/"))
     (fs/spit fs* meta-path (impl/write-edn meta))
     (fs/spit fs* vec-path (json/generate-string (mapv (comp vec seq :vector) packed)))
-    packed))
+    (swap! search-cache dissoc [fs* root crew])
+    packed)))
+
+(defn- index-stamp [fs* path]
+  [(fs/modified fs* path) (fs/size fs* path)])
+
+(defn read-search-index
+  "Read the lexical and vector index once per crew, until either file changes."
+  [fs* root crew]
+  (let [meta-path (index-path root crew)
+        vec-path (vectors-path root crew)
+        key [fs* root crew]
+        stamp [(index-stamp fs* meta-path) (index-stamp fs* vec-path)]]
+    (if (= stamp (get-in @search-cache [key :stamp]))
+      (get-in @search-cache [key :value])
+      (let [meta (when (fs/exists? fs* meta-path)
+                   (edn/read-string (fs/slurp fs* meta-path)))
+            raw (vectors-raw fs* root crew)
+            vecs (when raw
+                   (try (mapv int-array (json/parse-string raw))
+                        (catch Exception _ nil)))
+            rows (vec (:rows meta))
+            value (when (and (:scale meta) vecs (= (count rows) (count vecs)))
+                    {:rows (mapv (fn [row v] (assoc row :vector v)) rows vecs)
+                     :scenes (:scenes meta) :df (:df meta)})]
+        (swap! search-cache assoc key {:stamp stamp :value value})
+        value))))
 
 (defn read-index
   "Packed rows with :vector as a primitive int array, or [] when absent
@@ -166,7 +197,14 @@
                 kept  (if rebuild? [] existing)
                 rows  (vec (concat kept fresh))]
             (when (or rebuild? (seq fresh) (seq existing) (pos? skipped-routine))
-              (write-index! fs* root crew rows))
+              (write-index! fs* root crew rows
+                            (into {} (map (fn [{:keys [episode-id scene]}]
+                                            [(:id scene)
+                                             {:episode-id episode-id
+                                              :ended-at (:ended-at scene)
+                                              :gist (:gist scene)
+                                              :tokens (score/token-set (str (:gist scene) " " (:text scene)))}])
+                                          pairs))))
             {:new (count fresh)
              :skipped-routine skipped-routine
              :rows rows}))))))

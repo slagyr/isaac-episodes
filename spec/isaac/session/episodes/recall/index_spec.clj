@@ -77,6 +77,20 @@
           (should= (norm "wine") (vec (:vector (first rows))))
           (should= (norm "pinot") (vec (:vector (second rows)))))))
 
+    (it "refreshes lexical metadata when another scene is sealed"
+      (let [cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}]
+        (write-closed! @mem "cordelia" "ep1"
+                       [{:id "s1" :gist "Wine" :text "pinot wine" :ended-at "2026-03-01T10:05:00"}])
+        (sut/index-crew! @mem root "cordelia" cfg {})
+        (write-closed! @mem "cordelia" "ep2"
+                       [{:id "s2" :gist "Wine" :text "red wine" :ended-at "2026-03-01T10:09:00"}])
+        (sut/index-crew! @mem root "cordelia" cfg {})
+        (let [{:keys [scenes df]} (sut/read-search-index @mem root "cordelia")]
+          (should= 2 (count scenes))
+          (should= 2 (get df "wine"))
+          (should= "ep2" (get-in scenes ["s2" :episode-id]))
+          (should= #{"wine" "red"} (get-in scenes ["s2" :tokens])))))
+
     (it "is idempotent by (scene-id, kind, model)"
       (let [cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}]
         (write-closed! @mem "cordelia" "ep1"

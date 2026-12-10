@@ -2,7 +2,6 @@
   "Hybrid retrieval over a crew's packed index."
   (:require
     [clojure.string :as str]
-    [isaac.session.episodes.store :as store]
     [isaac.session.episodes.crew :as episode-crew]
     [isaac.foundation.fs :as fs]
     [isaac.session.episodes.recall.embedding :as embedding]
@@ -58,12 +57,6 @@
         by-model (frequencies (map :model stale))]
     by-model))
 
-(defn- scene-lookup [fs* root crew]
-  (into {}
-        (for [ep (store/list-episodes fs* root crew)
-              scene (store/list-scenes fs* root crew (:id ep))]
-          [(:id scene) (assoc scene :episode-id (:id ep))])))
-
 (defn- rows-by-scene [rows model]
   (->> rows
        (filter #(= model (:model %)))
@@ -95,16 +88,23 @@
       (let [heap-before (let [rt (Runtime/getRuntime)]
                           (- (.totalMemory rt) (.freeMemory rt)))
             t-index (System/nanoTime)
-            rows  (index/read-index fs* root crew)
+            search-index (index/read-search-index fs* root crew)
+            rows  (:rows search-index)
             index-ms (quot (- (System/nanoTime) t-index) 1000000)
             heap-index (heap-delta heap-before
                                    (let [rt (Runtime/getRuntime)]
                                      (- (.totalMemory rt) (.freeMemory rt))))
             model (configured-model cfg)
             matching (filter #(= model (:model %)) rows)]
-        (if (and (seq rows) (empty? matching))
+        (cond
+          (nil? (:scenes search-index))
+          {:error :stale-index
+           :message "index lacks lexical data — run isaac episodes index --rebuild"}
+
+          (and (seq rows) (empty? matching))
           {:error   :no-rows
            :message (str "no rows for model " model " — run isaac episodes index")}
+          :else
           (let [t-embed (System/nanoTime)
                 embed   (embedding/embed-texts cfg [query-text])
                 qvec    (when-let [raw (first (:vectors embed))]
@@ -113,9 +113,8 @@
                 w       (score/resolve-weights cfg (or weights {}))
                 floor*  (score/resolve-floor cfg (select-keys opts [:floor-cos]))
                 hl      (or half-life (get-in cfg [:episodes :recall :half-life]) 30.0)
-                t-scenes (System/nanoTime)
-                scenes  (scene-lookup fs* root crew)
-                scenes-ms (quot (- (System/nanoTime) t-scenes) 1000000)
+                scenes  (:scenes search-index)
+                scenes-ms 0
                 t-score (System/nanoTime)
                 grouped (rows-by-scene rows model)
                 stale   (group-stale rows model)
@@ -123,11 +122,7 @@
                                 (let [parts (map (fn [[m n]] (str n " stale rows (" m ")")) stale)]
                                   (str (str/join ", " parts) " — run isaac episodes index --rebuild")))
                 q-terms (score/tokenize query-text)
-                tokensets (into {}
-                                (map (fn [[sid s]]
-                                       [sid (score/token-set (str (:gist s) " " (:text s)))]))
-                                scenes)
-                df      (score/document-frequency (vals tokensets) q-terms)
+                df      (select-keys (:df search-index) q-terms)
                 n-scenes (count scenes)
                 hits
                 (for [[scene-id scene] scenes
@@ -141,8 +136,8 @@
                             gist-cos (if (and qvec (:vector gist-row))
                                        (score/cosine qvec (:vector gist-row))
                                        0.0)
-                            lex-hay  (or (get tokensets scene-id)
-                                         (str (:gist scene) " " (:text scene)))
+                            lex-hay  (or (:tokens scene)
+                                         (:tokens scene))
                             lex      (score/lexical query-text lex-hay {:df df :n n-scenes})
                             terms    (score/matched-terms query-text lex-hay)
                             rec      (score/recency (age-days (:ended-at scene) now) hl)
