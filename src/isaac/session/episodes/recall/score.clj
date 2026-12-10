@@ -19,6 +19,8 @@
    core fns; the scale divides out once per dot."
   10000.0)
 
+(defn short-array? [v] (instance? (Class/forName "[S") v))
+
 (defn int-array?
   "True when v is a primitive int[]. SCI-safe."
   [v]
@@ -64,14 +66,14 @@
       (double (reduce + 0.0 (map * a b))))))
 
 (defn- unit-scale [v]
-  (if (int-array? v) VECTOR_SCALE 1.0))
+  (if (or (int-array? v) (short-array? v)) VECTOR_SCALE 1.0))
 
 (defn cosine
   "Cosine similarity. Unit float arrays and/or quantized int arrays
    reduce to a scaled dot; generic seqs get the full normalized form.
    Empty/zero vectors → 0.0."
   [a b]
-  (if (or (float-array? a) (int-array? a) (float-array? b) (int-array? b))
+  (if (or (float-array? a) (int-array? a) (short-array? a) (float-array? b) (int-array? b) (short-array? b))
     (let [d (/ (dot a b) (* (unit-scale a) (unit-scale b)))]
       (cond
         (Double/isNaN d) 0.0

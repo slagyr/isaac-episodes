@@ -192,7 +192,7 @@
           provider (llm-provider/make-provider "grover" {:api "grover" :auth "none"})
           _ (grover/enqueue! [{:type "text" :content "1-2: Reef charting"}])
           cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}]
-      (with-redefs [isaac.session.episodes.recall.index/index-crew! (fn [& _] (throw (ex-info "nightbird down" {})))]
+      (with-redefs [isaac.session.episodes.recall.index/index-episode! (fn [& _] (throw (ex-info "nightbird down" {})))]
         (let [result (sut/close-episode! {:fs @mem :root @root :crew "cordelia"
                                           :episode-id (:id session)
                                           :session-store @ss

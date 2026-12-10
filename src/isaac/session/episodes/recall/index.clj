@@ -1,5 +1,5 @@
 (ns isaac.session.episodes.recall.index
-  "Per-crew retrieval index with little-endian 16-bit vectors and legacy JSON reads."
+  "Per-crew retrieval index with compact vectors and atomic episode segments."
   (:require
     [cheshire.core :as json]
     [clojure.edn :as edn]
@@ -9,7 +9,9 @@
     [isaac.session.episodes.recall.embedding :as embedding]
     [isaac.session.episodes.recall.score :as score]
     [isaac.agent.session.store.impl-common :as impl])
-  (:import (java.nio ByteBuffer ByteOrder)))
+  (:import (java.nio ByteBuffer ByteOrder)
+           (java.nio.file Files StandardCopyOption)
+           (java.util UUID)))
 
 (defn recall-dir [root crew]
   (str (impl/crew-sessions-dir root crew) "/recall"))
@@ -39,7 +41,7 @@
           data (short-array (* dims row-count))]
       (.get shorts data)
       (mapv (fn [i]
-              (int-array (map int (java.util.Arrays/copyOfRange data (* i dims) (* (inc i) dims)))))
+              (java.util.Arrays/copyOfRange data (* i dims) (* (inc i) dims)))
             (range row-count)))))
 
 (defn- read-vectors [fs* root crew meta]
@@ -61,11 +63,69 @@
   "Coerce a row vector to quantized ints (idempotent for int arrays)."
   [v]
   (cond
-    (score/int-array? v)   v
+    (or (score/int-array? v) (score/short-array? v)) v
     (score/float-array? v) (score/quantize-vector v)
     :else                  (score/quantize-vector (score/normalize-vector v))))
 
 (defonce ^:private search-cache (atom {}))
+
+(defn- publish-manifest! [fs* from to]
+  ;; RealFs/-move deletes the destination before rename, leaving a crash gap.
+  ;; Files.move replaces it atomically; memory Fs has an atomic map swap.
+  (if (instance? (class (fs/real-fs)) fs*)
+    (Files/move (.toPath (java.io.File. from)) (.toPath (java.io.File. to))
+                (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE
+                                                StandardCopyOption/REPLACE_EXISTING]))
+    (fs/move fs* from to)))
+
+(defn- manifest-path [root crew]
+  (str (recall-dir root crew) "/segments.edn"))
+
+(defn- vocabulary [scenes]
+  (vec (sort (set (mapcat :tokens (vals scenes))))))
+
+(defn- pack-words [scenes]
+  (let [vocab (vocabulary scenes)
+        ids (zipmap vocab (range))]
+    {:vocabulary vocab
+     :scenes (into {} (map (fn [[id scene]]
+                             [id (update scene :tokens #(mapv ids %))]) scenes))
+     :df (mapv #(count (filter (fn [scene] (some #{%} (:tokens scene))) (vals scenes))) vocab)}))
+
+(defn- extend-words [old additions]
+  (let [old (or old {:rows [] :scenes {} :vocabulary [] :term-ids {} :df (int-array 0)})
+        added-terms (->> additions vals (mapcat :tokens) set
+                         (remove (:term-ids old)) sort vec)
+        vocab (into (vec (:vocabulary old)) added-terms)
+        ids (into (or (:term-ids old) {})
+                  (map vector added-terms (range (count (:vocabulary old))
+                                                 (+ (count (:vocabulary old)) (count added-terms)))))
+        df (java.util.Arrays/copyOf ^ints (:df old) (count vocab))
+        scenes (into (:scenes old)
+                     (map (fn [[id scene]]
+                            (let [terms (set (:tokens scene))]
+                              (doseq [term terms]
+                                (let [i (ids term)]
+                                  (aset-int df i (inc (aget df i)))))
+                              [id (assoc scene :tokens (int-array (map ids terms)))])) additions))]
+    (assoc old :vocabulary vocab :term-ids ids :df df :scenes scenes)))
+
+(defn- unpack-words [meta]
+  (if-let [vocab (:vocabulary meta)]
+    (let [ids (zipmap vocab (range))]
+      {:scenes (when (:scenes meta)
+                  (into {} (map (fn [[id scene]]
+                                  [id (update scene :tokens int-array)]) (:scenes meta))))
+       :df (when (:df meta) (int-array (:df meta))) :term-ids ids :vocabulary vocab})
+    ;; Pre-vocabulary packed indexes already carry lexical sets and a string-keyed
+    ;; df. Convert them on load, including the warm cache used by episode closes.
+    ;; An index with no lexical scenes remains stale until a manual rebuild.
+    (when (:scenes meta)
+      (select-keys (extend-words nil (:scenes meta))
+                   [:scenes :df :term-ids :vocabulary]))))
+
+
+(declare segments)
 
 (defn write-index!
   "Overwrite packed index.edn + vectors.bin. Vectors unit-normalized and
@@ -79,13 +139,15 @@
                     (count (:vector (first packed)))
                     0)
         model     (or (:model (last packed)) "")
+        words     (when scenes (pack-words scenes))
         meta      {:format :short-le
                    :row-count (count packed)
                    :dims  dims
                    :model model
                    :scale (long score/VECTOR_SCALE)
-                   :scenes scenes
-                   :df    (when scenes (frequencies (mapcat :tokens (vals scenes))))
+                   :scenes (:scenes words)
+                   :vocabulary (:vocabulary words)
+                   :df (:df words)
                    :rows  (mapv #(select-keys % [:session-id :episode-id :scene-id :kind :model])
                                 packed)}
         meta-path (index-path root crew)
@@ -95,6 +157,12 @@
     (fs/spit fs* meta-path (impl/write-edn meta))
     (when (fs/exists? fs* (json-path root crew))
       (fs/delete fs* (json-path root crew)))
+    (when (fs/exists? fs* (manifest-path root crew))
+      (let [old-segments (segments fs* root crew)]
+        (fs/delete fs* (manifest-path root crew))
+        (doseq [name old-segments
+                ext [".edn" ".bin"]]
+          (fs/delete fs* (str (recall-dir root crew) "/" name ext)))))
     (swap! search-cache dissoc [fs* root crew])
     packed)))
 
@@ -106,8 +174,34 @@
     (let [meta (edn/read-string (fs/slurp fs* (index-path root crew)))
           vecs (read-vectors fs* root crew meta)]
       (when (and (:scale meta) vecs)
-        {:rows (mapv (fn [row v] (assoc row :vector v)) (:rows meta) vecs)
-         :scenes (:scenes meta) :df (:df meta)}))))
+        (assoc (unpack-words meta)
+               :rows (mapv (fn [row v] (assoc row :vector v)) (:rows meta) vecs))))))
+
+(defn- segments [fs* root crew]
+  (when (fs/exists? fs* (manifest-path root crew))
+    (edn/read-string (fs/slurp fs* (manifest-path root crew)))))
+
+(defn- load-search-index [fs* root crew]
+  (let [base (load-index fs* root crew)
+        additions (mapv (fn [name]
+                          (let [meta (edn/read-string (fs/slurp fs* (str (recall-dir root crew) "/" name ".edn")))
+                                bytes (fs/read-bytes fs* (str (recall-dir root crew) "/" name ".bin")
+                                                     0 (* 2 (:dims meta) (:row-count meta)))
+                                vecs (decode-vectors bytes (:dims meta) (:row-count meta))]
+                            (when vecs
+                              {:rows (mapv (fn [row v] (assoc row :vector v)) (:rows meta) vecs)
+                               :scenes (into {} (map (fn [[id scene]]
+                                                       [id (update scene :tokens
+                                                                   #(set (map (:vocabulary meta) %)))])
+                                                     (:scenes meta)))})))
+                        (or (segments fs* root crew) []))]
+    (when (and base (every? some? additions))
+      (if (seq additions)
+        (reduce (fn [acc {:keys [rows scenes]}]
+                  (-> (extend-words acc scenes)
+                      (update :rows into rows)))
+                base additions)
+        base))))
 
 (defn read-search-index
   "Read lexical and vector index once per crew, until either file changes."
@@ -116,17 +210,18 @@
         key [fs* root crew]
         stamp [(index-stamp fs* meta-path)
                (index-stamp fs* (vectors-path root crew))
-               (index-stamp fs* (json-path root crew))]]
+               (index-stamp fs* (json-path root crew))
+               (index-stamp fs* (manifest-path root crew))]]
     (if (= stamp (get-in @search-cache [key :stamp]))
       (get-in @search-cache [key :value])
-      (let [value (load-index fs* root crew)]
+      (let [value (load-search-index fs* root crew)]
         (swap! search-cache assoc key {:stamp stamp :value value})
         value))))
 
 (defn read-index
-  "Packed rows with primitive int vectors, or [] when absent or unreadable."
+  "Packed rows with short or legacy int vectors, or [] when absent or unreadable."
   [fs* root crew]
-  (or (:rows (load-index fs* root crew)) []))
+  (or (:rows (load-search-index fs* root crew)) []))
 
 (defn row-key [row]
   [(:scene-id row) (:kind row) (:model row)])
@@ -175,6 +270,60 @@
               (when verbose?
                 (println (str "  embedded " (count acc) "/" total)))
               (recur (drop EMBED_BATCH remaining) acc))))))))
+
+(defn index-episode!
+  "Commit only newly sealed scenes of one episode through an atomic segment manifest."
+  [fs* root crew episode-id cfg]
+  (let [ep (store/read-episode fs* root crew episode-id)
+        current (when (fs/exists? fs* (index-path root crew))
+                  (read-search-index fs* root crew))
+        model (or (configured-model cfg) "")
+        existing (set (map row-key (:rows current)))
+        scenes (remove nil? (store/list-scenes fs* root crew episode-id))
+        needed (for [scene scenes
+                     :when (not (:routine scene))
+                     {:keys [kind text]} (scene-payloads scene)
+                     :when (not (contains? existing [(:id scene) kind model]))]
+                 {:session-id (or (:session-id ep) (:thread ep))
+                  :episode-id episode-id :scene-id (:id scene) :kind kind :model model :text text})
+        vectors (if (seq needed) (embed-batched cfg (mapv :text needed)) [])]
+    (if (:error vectors)
+      vectors
+      (let [_ (when (and (seq needed) (nil? current))
+                (write-index! fs* root crew [] {}))
+            _ (when (and (seq needed) (nil? current))
+                (read-search-index fs* root crew))
+            fresh (mapv (fn [row v] (assoc (dissoc row :text) :vector (short-array (->packed (score/normalize-vector v)))))
+                        needed vectors)]
+        (when (seq fresh)
+          (let [name (str "segment-" (UUID/randomUUID))
+                dir (recall-dir root crew)
+                dims (count (:vector (first fresh)))
+                seen (set (map :scene-id fresh))
+                scene-data (into {} (for [scene scenes :when (contains? seen (:id scene))]
+                                      [(:id scene) {:episode-id episode-id :ended-at (:ended-at scene)
+                                                    :gist (:gist scene)
+                                                    :tokens (score/token-set (str (:gist scene) " " (:text scene)))}]))
+                words (pack-words scene-data)
+                meta {:dims dims :row-count (count fresh) :rows (mapv #(dissoc % :vector) fresh)
+                      :scenes (:scenes words) :vocabulary (:vocabulary words)}
+                manifest (manifest-path root crew)
+                next-segments (conj (vec (or (segments fs* root crew) [])) name)]
+            (fs/mkdirs fs* dir)
+            (fs/write-bytes fs* (str dir "/" name ".bin") (encode-vectors fresh dims))
+            (fs/spit fs* (str dir "/" name ".edn") (impl/write-edn meta))
+            (fs/spit fs* (str manifest ".tmp") (impl/write-edn next-segments))
+            (publish-manifest! fs* (str manifest ".tmp") manifest)
+            ;; Only the new scene words are converted; old arrays and rows stay shared.
+            (when-let [cached (get @search-cache [fs* root crew])]
+              (let [value (-> (extend-words (:value cached) scene-data)
+                              (update :rows into fresh))
+                    stamp [(index-stamp fs* (index-path root crew))
+                           (index-stamp fs* (vectors-path root crew))
+                           (index-stamp fs* (json-path root crew))
+                           (index-stamp fs* manifest)]]
+                (swap! search-cache assoc [fs* root crew] {:stamp stamp :value value})))))
+        {:new (count fresh) :rows (into (vec (:rows current)) fresh)}))))
 
 (defn index-crew!
   "Embed sealed scenes into the per-crew packed index.

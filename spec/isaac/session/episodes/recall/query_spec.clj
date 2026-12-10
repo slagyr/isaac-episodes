@@ -117,6 +117,14 @@
         (should= ["s1" "s2"] (mapv :scene-id (:hits (sut/query @mem root "cordelia" "wine" cfg {})))))
       (should= [] (filter #(re-find #"/episodes/|\\.md$" %) @reads))))
 
+  (it "does not recall a deleted scene until the manual prune"
+    (write-closed! @mem "cordelia" "ep1"
+                   [{:id "s1" :gist "Wine" :text "pinot wine"
+                     :ended-at "2026-03-01T10:05:00"}])
+    (index/index-crew! @mem root "cordelia" cfg {})
+    (fs/delete @mem (str (store/episode-path root "cordelia" "ep1") "/s1.md"))
+    (should= [] (:hits (sut/query @mem root "cordelia" "wine" cfg {}))))
+
   (it "returns the same complete ranking as scene-based recall for sealed and routine scenes"
     (write-closed! @mem "cordelia" "ep1"
                    [{:id "s1" :gist "Wine pairing" :text "pinot wine"

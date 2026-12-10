@@ -46,7 +46,7 @@
         (should= 1 (count got))
         (should= "ep1" (:episode-id (first got)))
         (should= :gist (:kind (first got)))
-        (should (score/int-array? (:vector (first got))))
+        (should (score/short-array? (:vector (first got))))
         (should= [6000 0 8000] (vec (:vector (first got)))))))
 
   (it "writes little-endian shorts in row order with dimensions and count"
@@ -111,6 +111,149 @@
     (should= ["s1" :gist "mini-embed"]
              (sut/row-key {:scene-id "s1" :kind :gist :model "mini-embed"})))
 
+  (it "keeps loaded vectors as compact short arrays without widening"
+    (sut/write-index! @mem root "cordelia"
+                      [{:scene-id "s1" :kind :text :model "mini" :vector [3 0 4]}])
+    (should (instance? (Class/forName "[S")
+                       (:vector (first (sut/read-index @mem root "cordelia"))))))
+
+  (it "stores vocabulary once and scene words as integer ids"
+    (sut/write-index! @mem root "cordelia" []
+                      {"s1" {:tokens #{"wine" "pinot"} :gist "Wine"}
+                       "s2" {:tokens #{"wine"} :gist "Wine"}})
+    (let [meta (edn/read-string (fs/slurp @mem (sut/index-path root "cordelia")))
+          loaded (sut/read-search-index @mem root "cordelia")]
+      (should (vector? (:vocabulary meta)))
+      (should (instance? (Class/forName "[I") (get-in loaded [:scenes "s1" :tokens])))
+      (should (instance? (Class/forName "[I") (:df loaded)))
+      (should= 2 (aget ^ints (:df loaded) (get (:term-ids loaded) "wine")))))
+
+  (it "adds to a pre-vocabulary packed index without losing old recall or reloading the warm cache"
+    (let [crew "cordelia"
+          cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
+          opts {:now "2026-03-02T10:00:00" :floor-cos 0}]
+      (write-closed! @mem crew "ep1" [{:id "s1" :gist "wine" :text "pinot"
+                                        :ended-at "2026-03-01T10:05:00"}])
+      (sut/index-crew! @mem root crew cfg {})
+      (let [path (sut/index-path root crew)
+            meta (edn/read-string (fs/slurp @mem path))
+            legacy (-> meta
+                       (dissoc :vocabulary)
+                       (assoc :scenes {"s1" {:episode-id "ep1" :ended-at "2026-03-01T10:05:00"
+                                              :gist "wine" :tokens #{"wine" "pinot"}}}
+                              :df {"wine" 1 "pinot" 1}))]
+        (fs/spit @mem path (pr-str legacy)))
+      (should= ["s1"] (mapv :scene-id (:hits (query/query @mem root crew "wine" cfg opts))))
+      (write-closed! @mem crew "ep2" [{:id "s2" :gist "wine" :text "grape"
+                                        :ended-at "2026-03-01T10:09:00"}])
+      (should= 2 (:new (sut/index-episode! @mem root crew "ep2" cfg)))
+      (with-redefs [fs/slurp (fn [& _] (throw (ex-info "cache reloaded" {})))]
+        (let [index (sut/read-search-index @mem root crew)
+              ids (:term-ids index)]
+          (should= #{"s1" "s2"} (set (keys (:scenes index))))
+          (should= 2 (aget ^ints (:df index) (ids "wine")))
+          (should= 1 (aget ^ints (:df index) (ids "grape")))
+          (should (instance? (Class/forName "[I") (get-in index [:scenes "s1" :tokens])))))
+      (should= #{"s1" "s2"} (set (map :scene-id (:hits (query/query @mem root crew "wine" cfg opts)))))
+      (should= ["grape"] (:terms (first (:hits (query/query @mem root crew "grape" cfg opts)))))))
+
+  (it "adds a sealed episode without scanning old scenes or rewriting the base files"
+    (let [cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}]
+      (write-closed! @mem "cordelia" "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (sut/index-crew! @mem root "cordelia" cfg {})
+      (sut/read-search-index @mem root "cordelia")
+      (let [base (fs/slurp @mem (sut/index-path root "cordelia"))
+            vectors (vec (fs/read-bytes @mem (sut/vectors-path root "cordelia") 0
+                                         (fs/size @mem (sut/vectors-path root "cordelia"))))
+            old (store/list-scenes @mem root "cordelia" "ep1")]
+        (write-closed! @mem "cordelia" "ep2" [{:id "s2" :gist "red" :text "wine"}])
+        (with-redefs [store/list-scenes (fn [fs* r c eid]
+                                          (when (= "ep1" eid) (throw (ex-info "old scene read" {})))
+                                          (if (= "ep2" eid) [{:id "s2" :gist "red" :text "wine"}]
+                                              old))]
+          (should= 2 (:new (sut/index-episode! @mem root "cordelia" "ep2" cfg))))
+        (let [manifest (edn/read-string (fs/slurp @mem (str (sut/recall-dir root "cordelia") "/segments.edn")))
+              segment (edn/read-string (fs/slurp @mem (str (sut/recall-dir root "cordelia") "/" (first manifest) ".edn")))]
+          (should (vector? (:vocabulary segment)))
+          (should (every? integer? (get-in segment [:scenes "s2" :tokens]))))
+        (should= base (fs/slurp @mem (sut/index-path root "cordelia")))
+        (should= vectors (vec (fs/read-bytes @mem (sut/vectors-path root "cordelia") 0
+                                              (fs/size @mem (sut/vectors-path root "cordelia")))))
+        (with-redefs [fs/slurp (fn [& _] (throw (ex-info "cache reloaded" {})))]
+          (should= 4 (count (:rows (sut/read-search-index @mem root "cordelia"))))))))
+
+  (it "a later sealed episode extends vocabulary and document frequency in the warm cache"
+    (let [cfg {:episodes {:embedding {:api "grover" :model "mini"}}}]
+      (write-closed! @mem "cordelia" "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (sut/index-crew! @mem root "cordelia" cfg {})
+      (sut/read-search-index @mem root "cordelia")
+      (write-closed! @mem "cordelia" "ep2" [{:id "s2" :gist "wine" :text "grape"}])
+      (sut/index-episode! @mem root "cordelia" "ep2" cfg)
+      (let [index (sut/read-search-index @mem root "cordelia")
+            ids (:term-ids index)]
+        (should= 2 (aget ^ints (:df index) (ids "wine")))
+        (should= 1 (aget ^ints (:df index) (ids "grape")))
+        (should (some #{(ids "grape")} (seq (get-in index [:scenes "s2" :tokens])))))))
+
+  (it "starts an empty index from just the episode being sealed"
+    (write-closed! @mem "cordelia" "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+    (with-redefs [store/list-episodes (fn [& _] (throw (ex-info "crew scanned" {})))]
+      (should= 2 (:new (sut/index-episode! @mem root "cordelia" "ep1"
+                                          {:episodes {:embedding {:api "grover" :model "mini"}}}))))
+    (with-redefs [fs/slurp (fn [& _] (throw (ex-info "cache reloaded" {})))]
+      (should= 2 (count (:rows (sut/read-search-index @mem root "cordelia"))))))
+
+  (it "ignores an unfinished segment until its manifest is committed"
+    (sut/write-index! @mem root "cordelia" [] {})
+    (let [dir (sut/recall-dir root "cordelia")]
+      (fs/spit @mem (str dir "/segment-orphan.edn") "{:rows [{:scene-id \"orphan\"}]}")
+      (should= [] (sut/read-index @mem root "cordelia"))))
+
+  (it "leaves the last committed index readable when a segment cannot be published"
+    (let [cfg {:episodes {:embedding {:api "grover" :model "mini"}}}]
+      (write-closed! @mem "cordelia" "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (sut/index-episode! @mem root "cordelia" "ep1" cfg)
+      (write-closed! @mem "cordelia" "ep2" [{:id "s2" :gist "race" :text "regatta"}])
+      (let [real-move fs/move]
+        (with-redefs [fs/move (fn [& _] (throw (ex-info "power lost" {})))]
+          (try (sut/index-episode! @mem root "cordelia" "ep2" cfg)
+               (catch Exception _ nil)))
+        (should= ["s1"] (distinct (mapv :scene-id (sut/read-index @mem root "cordelia"))))
+        (should= 2 (:new (sut/index-episode! @mem root "cordelia" "ep2" cfg)))
+        (should= ["s1" "s2"] (distinct (mapv :scene-id (sut/read-index @mem root "cordelia")))))))
+
+  (it "a manual rebuild compacts published segments and prunes deleted scenes"
+    (let [cfg {:episodes {:embedding {:api "grover" :model "mini"}}}]
+      (write-closed! @mem "cordelia" "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (sut/index-episode! @mem root "cordelia" "ep1" cfg)
+      (write-closed! @mem "cordelia" "ep2" [{:id "s2" :gist "race" :text "regatta"}])
+      (sut/index-episode! @mem root "cordelia" "ep2" cfg)
+      (should= 4 (count (sut/read-index @mem root "cordelia")))
+      (fs/delete @mem (str (store/episode-path root "cordelia" "ep1") "/s1.md"))
+      (sut/index-crew! @mem root "cordelia" cfg {:rebuild? true})
+      (should= ["s2"] (distinct (mapv :scene-id (sut/read-index @mem root "cordelia"))))
+      (should-not (fs/exists? @mem (str (sut/recall-dir root "cordelia") "/segments.edn")))))
+
+  (it "short-array scoring preserves the 16-bit top ten including rare-word ties"
+    (let [cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
+          scenes (mapv (fn [i] {:id (str "s" i) :gist (str "wine " i)
+                                :text (if (even? i) "pinot wine" "grape race")
+                                :ended-at "2026-03-01T10:05:00"}) (range 12))]
+      (write-closed! @mem "cordelia" "ep1" scenes)
+      (sut/index-crew! @mem root "cordelia" cfg {})
+      (let [rows (sut/read-index @mem root "cordelia")
+            opts {:now "2026-03-02T10:00:00" :top 10}
+            queries ["wine" "grape" "pinot race"]]
+        (doseq [q queries]
+          (let [expected (mapv :scene-id (:hits (query/query @mem root "cordelia" q cfg opts)))]
+            (sut/write-index! @mem root "cordelia"
+                              (mapv #(update % :vector int-array) rows)
+                              (into {} (for [scene scenes]
+                                         [(:id scene) {:episode-id "ep1" :ended-at (:ended-at scene)
+                                                       :gist (:gist scene)
+                                                       :tokens (score/token-set (str (:gist scene) " " (:text scene)))}])))
+            (should= expected (mapv :scene-id (:hits (query/query @mem root "cordelia" q cfg opts)))))))))
+
   (context "index-crew!"
     (it "embeds gist and text for each sealed scene"
       (let [cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}]
@@ -139,9 +282,11 @@
         (sut/index-crew! @mem root "cordelia" cfg {})
         (let [{:keys [scenes df]} (sut/read-search-index @mem root "cordelia")]
           (should= 2 (count scenes))
-          (should= 2 (get df "wine"))
+          (should= 2 (aget ^ints df (get (:term-ids (sut/read-search-index @mem root "cordelia")) "wine")))
           (should= "ep2" (get-in scenes ["s2" :episode-id]))
-          (should= #{"wine" "red"} (get-in scenes ["s2" :tokens])))))
+          (should= #{"wine" "red"}
+                   (set (map (:vocabulary (sut/read-search-index @mem root "cordelia"))
+                             (get-in scenes ["s2" :tokens])))))))
 
     (it "is idempotent by (scene-id, kind, model)"
       (let [cfg {:episodes {:embedding {:api "grover" :model "mini-embed"}}}]

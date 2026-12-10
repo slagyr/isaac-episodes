@@ -6,6 +6,7 @@
     [isaac.foundation.fs :as fs]
     [isaac.session.episodes.recall.embedding :as embedding]
     [isaac.session.episodes.recall.index :as index]
+    [isaac.session.episodes.store :as store]
     [isaac.session.episodes.recall.score :as score]
     [isaac.agent.tool.memory :as memory])
   (:import
@@ -122,7 +123,12 @@
                                 (let [parts (map (fn [[m n]] (str n " stale rows (" m ")")) stale)]
                                   (str (str/join ", " parts) " — run isaac episodes index --rebuild")))
                 q-terms (score/tokenize query-text)
-                df      (select-keys (:df search-index) q-terms)
+                term-ids (:term-ids search-index)
+                query-ids (when term-ids (mapv term-ids q-terms))
+                df      (if term-ids
+                          (into {} (map (fn [term id] [term (if id (aget ^ints (:df search-index) id) 0)])
+                                        q-terms query-ids))
+                          (select-keys (:df search-index) q-terms))
                 n-scenes (count scenes)
                 hits
                 (for [[scene-id scene] scenes
@@ -136,15 +142,30 @@
                             gist-cos (if (and qvec (:vector gist-row))
                                        (score/cosine qvec (:vector gist-row))
                                        0.0)
-                            lex-hay  (or (:tokens scene)
-                                         (:tokens scene))
-                            lex      (score/lexical query-text lex-hay {:df df :n n-scenes})
-                            terms    (score/matched-terms query-text lex-hay)
+                            lex-hay  (:tokens scene)
+                            matched  (when term-ids (set (seq lex-hay)))
+                            terms    (if term-ids
+                                       (vec (keep identity (map (fn [term id] (when (and id (contains? matched id)) term))
+                                                       q-terms query-ids)))
+                                       (score/matched-terms query-text lex-hay))
+                            lex      (if term-ids
+                                       (let [denom (reduce + 0.0 (map #(score/idf n-scenes (get df %)) q-terms))]
+                                         (if (zero? denom) 0.0
+                                             (/ (reduce + 0.0 (map #(score/idf n-scenes (get df %)) terms)) denom)))
+                                       (score/lexical query-text lex-hay {:df df :n n-scenes}))
                             rec      (score/recency (age-days (:ended-at scene) now) hl)
                             blended  (score/blend {:text text-cos :gist gist-cos
                                                    :lex lex :rec rec}
                                                   w)]
-                      :when (or (seq kind-rows) (pos? (double lex)))]
+                      :when (and (or (seq kind-rows) (pos? (double lex)))
+                                 (let [row (first kind-rows)
+                                       episode-id (or (:episode-id scene) (:episode-id row))
+                                       session-id (:session-id row)]
+                                   (or (and session-id
+                                            (fs/exists? fs* (store/nested-scene-md-path
+                                                              root crew session-id episode-id scene-id)))
+                                       (fs/exists? fs* (str (store/episode-path root crew episode-id)
+                                                            "/" scene-id ".md")))))]
                   {:scene-id   scene-id
                    :episode-id (or (:episode-id scene) (:episode-id text-row) (:episode-id gist-row))
                    :score      blended

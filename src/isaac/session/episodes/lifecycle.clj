@@ -185,9 +185,9 @@
 (defn- index-after-close!
   "Embed+index scenes sealed by this close. Unconfigured embedding is a quiet
    skip; provider failure logs and leaves scenes unindexed."
-  [fs* root crew cfg]
+  [fs* root crew episode-id cfg]
   (try
-    (let [result (recall-index/index-crew! fs* root crew (or cfg {}) {})]
+    (let [result (recall-index/index-episode! fs* root crew episode-id (or cfg {}))]
       (cond
         (nil? result) nil
         (:error result)
@@ -291,7 +291,7 @@
                        merged))]
         (when closed
           (log/info :episodes/closed :episode episode-id :crew crew :thread (:thread existing)))
-        (let [indexed (when closed (index-after-close! fs* root crew cfg))]
+        (let [indexed (when closed (index-after-close! fs* root crew episode-id cfg))]
           (cond-> result
             closed (assoc :episode closed)
             (and indexed (pos? (or (:new indexed) 0)))
@@ -466,7 +466,7 @@
                 (assoc :scene-ids (mapv :id all))
                 (dissoc :open-scene-vector :open-scene-vector-n))]
     (store/write-episode! fs* root ep new-scenes)
-    (let [indexed (index-after-close! fs* root crew cfg)]
+    (let [indexed (index-after-close! fs* root crew (:id episode) cfg)]
       (log/info :episodes/live-sealed :episode (:id episode)
                 :sealed (count new-scenes) :trigger trigger)
       (cond-> {:status :sealed :sealed (count new-scenes)
