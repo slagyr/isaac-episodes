@@ -159,7 +159,7 @@
       (fs/spit @mem path (pr-str (dissoc (edn/read-string (fs/slurp @mem path)) :scenes)))
       (let [result (sut/query @mem root "cordelia" "wine" cfg {})]
         (should= :stale-index (:error result))
-        (should (re-find #"isaac episodes index --rebuild" (:message result))))))
+        (should (re-find #"run isaac episodes index \(keeps vectors" (:message result))))))
 
   (it "errors when zero rows match the configured model"
     (write-closed! @mem "cordelia" "ep1"

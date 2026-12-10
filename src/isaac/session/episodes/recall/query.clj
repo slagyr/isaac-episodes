@@ -99,7 +99,7 @@
         (cond
           (nil? (:scenes search-index))
           {:error :stale-index
-           :message "index lacks lexical data — run isaac episodes index --rebuild"}
+           :message "index lacks lexical data — run isaac episodes index (keeps vectors, adds word data)"}
 
           (and (seq rows) (empty? matching))
           {:error   :no-rows
