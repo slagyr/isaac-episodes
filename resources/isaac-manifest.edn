@@ -275,7 +275,7 @@
             {:type :int,
              :description
              "Number of next-ranked search hits injected as gist lines only. Default 2 [verify: default lives in code]."}}}}}}}}}}}},
- :version "0.1.6",
+ :version "0.1.7",
  :berths
  #:isaac.session.episodes{:embedding-api
                           {:description
