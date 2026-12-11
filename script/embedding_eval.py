@@ -2,7 +2,8 @@
 
 Usage: python3 script/embedding_eval.py --corpus ~/.isaac/embedding-eval/sample.json \
   --cases ~/.isaac/embedding-eval/cases.json --model nomic-embed-text
-Baseline uses existing corpus vectors; local models use Ollama's /api/embed.
+Requires numpy (install in a host-local venv); baseline uses existing corpus vectors;
+local models use Ollama's /api/embed. The input text is private: do not commit it.
 """
 import argparse
 import json
