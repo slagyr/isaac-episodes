@@ -9,10 +9,10 @@ import json
 import math
 import time
 import urllib.request
-
-import numpy as np
 from collections import defaultdict
 from pathlib import Path
+
+import numpy as np
 
 
 def prefix(model, kind, text):
