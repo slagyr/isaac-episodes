@@ -9,6 +9,8 @@ import json
 import math
 import time
 import urllib.request
+
+import numpy as np
 from collections import defaultdict
 from pathlib import Path
 
@@ -99,6 +101,9 @@ def run(corpus_path, cases_path, model, url):
     rows = [{'id': row['id'], 'vector': vector} for row, vector in zip(corpus, vectors)]
     query_times = []
     ranked = []
+    matrix = np.asarray(vectors, dtype=np.float32)
+    matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-12)
+    episode_ids = [row['id'].rsplit('/', 2)[0] for row in rows]
     for case in cases:
         if model == 'text-embedding-3-small':
             if 'baseline' not in case:
@@ -108,7 +113,11 @@ def run(corpus_path, cases_path, model, url):
             start = time.monotonic()
             vector = embed(model, [prefix(model, 'query', case['query'])], url)[0]
             query_times.append(time.monotonic() - start)
-        ranked.append(rank(vector, rows))
+        scores = matrix @ (np.asarray(vector, dtype=np.float32) / max(np.linalg.norm(vector), 1e-12))
+        episodes = defaultdict(lambda: -1.)
+        for episode, score in zip(episode_ids, scores):
+            episodes[episode] = max(episodes[episode], float(score))
+        ranked.append(sorted(episodes.items(), key=lambda entry: (-entry[1], entry[0])))
     return {'model': model, 'rows': len(rows), 'episodes': len({r['id'].rsplit('/', 2)[0] for r in rows}),
             'queries': len(cases), 'answerable': sum(bool(c['answers']) for c in cases),
             'dims': len(vectors[0]), 'int8_vector_bytes': len(rows)*len(vectors[0]),
