@@ -1,8 +1,7 @@
 ;; Embed ONLY private benchmark questions with the already configured OpenAI
 ;; endpoint. Takes resolved config from `isaac config get --reveal`; never reads raw config.
 ;; clojure -M script/embed_baseline_queries.clj <cases.json> <output.json> <resolved-config.json>
-(require '[cheshire.core :as json]
-)
+(require '[cheshire.core :as json])
 (let [[input output config-file] *command-line-args*]
   (when-not (and input output config-file)
     (throw (ex-info "Usage: embed_baseline_queries.clj <cases.json> <output.json> <config.json>" {})))
