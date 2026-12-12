@@ -141,7 +141,6 @@ Feature: Episodes — index
 
   # isaac-vcmh: an index that cannot be read is reported and left alone, never written over
   # with an empty or partial one. A plain run stops with an error; --rebuild still replaces it.
-  @wip
   Scenario: an unreadable index is reported and left alone; --rebuild replaces it
     Given config file "isaac.edn" containing:
       """

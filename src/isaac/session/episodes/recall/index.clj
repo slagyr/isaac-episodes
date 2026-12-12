@@ -60,7 +60,7 @@
         (decode-vectors (fs/read-bytes fs* (vectors-path root crew) 0
                                        (fs/size fs* (vectors-path root crew)))
                         (:dims meta) rows (:format meta)))
-      (when (and (:scale meta) (fs/exists? fs* (json-path root crew)))
+      (when (and (nil? (:format meta)) (:scale meta) (fs/exists? fs* (json-path root crew)))
         (try
           (let [vectors (mapv int-array (json/parse-string (fs/slurp fs* (json-path root crew))))]
             (when (and (= rows (count vectors))
@@ -104,11 +104,16 @@
 
 (defn- pack-words [scenes]
   (let [vocab (vocabulary scenes)
-        ids (zipmap vocab (range))]
+        ids (zipmap vocab (range))
+        df (int-array (count vocab))]
+    (doseq [scene (vals scenes)
+            term (set (:tokens scene))]
+      (let [i (ids term)]
+        (aset-int df i (inc (aget df i)))))
     {:vocabulary vocab
      :scenes (into {} (map (fn [[id scene]]
                              [id (update scene :tokens #(mapv ids %))]) scenes))
-     :df (mapv #(count (filter (fn [scene] (some #{%} (:tokens scene))) (vals scenes))) vocab)}))
+     :df (vec df)}))
 
 (defn- extend-words [old additions]
   (let [old (or old {:rows [] :scenes {} :vocabulary [] :term-ids {} :df (int-array 0)})
@@ -214,8 +219,12 @@
                           (let [meta (edn/read-string (fs/slurp fs* (str (recall-dir root crew) "/" name ".edn")))
                                 bytes (fs/read-bytes fs* (str (recall-dir root crew) "/" name ".bin")
                                                      0 (fs/size fs* (str (recall-dir root crew) "/" name ".bin")))
-                                vecs (decode-vectors bytes (:dims meta) (:row-count meta) (or (:format meta) :short-le))]
-                            (when vecs
+                                format (or (:format meta) :short-le)
+                                vecs (when (#{:short-le :int8-scaled} format)
+                                       (decode-vectors bytes (:dims meta) (:row-count meta) format))]
+                            (when (and vecs (= (:row-count meta) (count (:rows meta)))
+                                       (or (not= format :int8-scaled)
+                                           (= (:row-count meta) (count (:scales meta)))))
                               (when (not= :int8-scaled (:format meta))
                                 (let [rows (byte-rows meta vecs)]
                                   (fs/write-bytes fs* (str (recall-dir root crew) "/" name ".bin")
@@ -256,6 +265,27 @@
   "Packed rows with byte vectors, or [] when absent or unreadable."
   [fs* root crew]
   (or (:rows (load-search-index fs* root crew)) []))
+
+(defn- index-present? [fs* root crew]
+  (some #(fs/exists? fs* %)
+        [(index-path root crew) (vectors-path root crew)
+         (json-path root crew) (manifest-path root crew)]))
+
+(defn- readable-index [fs* root crew]
+  (when (index-present? fs* root crew)
+    (try
+      (let [index (load-search-index fs* root crew)]
+        (if index
+          {:index index}
+          {:error :index-unreadable :reason :invalid-index}))
+      (catch Exception _
+        {:error :index-unreadable :reason :invalid-index}))))
+
+(defn- index-error [crew {:keys [reason]}]
+  (log/error :recall/index-unreadable :crew crew :reason reason)
+  {:error :index-unreadable
+   :message (str "cannot read the recall index for crew " crew
+                 "; rebuild it with isaac episodes index --crew " crew " --rebuild")})
 
 (defn row-key [row]
   [(:scene-id row) (:kind row) (:model row)])
@@ -308,9 +338,11 @@
 (defn index-episode!
   "Commit only newly sealed scenes of one episode through an atomic segment manifest."
   [fs* root crew episode-id cfg]
-  (let [ep (store/read-episode fs* root crew episode-id)
-        current (when (fs/exists? fs* (index-path root crew))
-                  (read-search-index fs* root crew))
+  (let [state (readable-index fs* root crew)]
+    (if (:error state)
+      (index-error crew state)
+      (let [ep (store/read-episode fs* root crew episode-id)
+        current (:index state)
         model (or (configured-model cfg) "")
         existing (set (map row-key (:rows current)))
         scenes (remove nil? (store/list-scenes fs* root crew episode-id))
@@ -358,7 +390,7 @@
                            (index-stamp fs* (json-path root crew))
                            (index-stamp fs* manifest)]]
                 (swap! search-cache assoc [fs* root crew] {:stamp stamp :value value})))))
-        {:new (count fresh) :rows (into (vec (:rows current)) fresh)}))))
+        {:new (count fresh) :rows (into (vec (:rows current)) fresh)}))))))
 
 (defn index-crew!
   "Embed sealed scenes into the per-crew packed index.
@@ -367,11 +399,14 @@
    `--rebuild` (`:rebuild? true`) drops existing rows first."
   [fs* root crew cfg {:keys [rebuild?]}]
   ;; OpenAI-compatible /embeddings rejects empty input; ollama did not.
-  (let [embedder-result (embedding/embed-texts cfg ["ok"])]
-    (if (:error embedder-result)
-      embedder-result
+  (let [state (when-not rebuild? (readable-index fs* root crew))
+        embedder-result (when-not (:error state) (embedding/embed-texts cfg ["ok"]))]
+    (cond
+      (:error state) (index-error crew state)
+      (:error embedder-result) embedder-result
+      :else
       (let [model    (or (configured-model cfg) "")
-            existing (if rebuild? [] (read-index fs* root crew))
+            existing (if rebuild? [] (vec (:rows (:index state))))
             pairs    (->> (list-closed-scenes fs* root crew)
                           (filter :scene)
                           (filter (fn [{:keys [backing-session legacy-backing]}]

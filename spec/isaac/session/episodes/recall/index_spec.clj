@@ -4,6 +4,7 @@
     [cheshire.core :as json]
     [clojure.edn :as edn]
     [isaac.foundation.fs :as fs]
+    [isaac.foundation.logger :as log]
     [isaac.session.episodes.recall.embedding :as embedding]
     [isaac.session.episodes.recall.index :as sut]
     [isaac.session.episodes.recall.query :as query]
@@ -50,6 +51,72 @@
   (it "index path is sessions/<crew>/recall/index.edn"
     (should= (str root "/sessions/cordelia/recall/index.edn")
              (sut/index-path root "cordelia")))
+
+  (it "does not overwrite a damaged index on episode close"
+    (let [crew "cordelia" cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
+          path (sut/index-path root crew) vectors (sut/vectors-path root crew)]
+      (write-closed! @mem crew "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (sut/index-crew! @mem root crew cfg {})
+      (fs/write-bytes @mem vectors (.getBytes "damaged" "UTF-8"))
+      (let [original (fs/slurp @mem path)]
+        (log/capture-logs
+          (should= :index-unreadable (:error (sut/index-episode! @mem root crew "ep1" cfg)))
+          (should= original (fs/slurp @mem path))
+          (should= "damaged" (String. (fs/read-bytes @mem vectors 0 (fs/size @mem vectors)) "UTF-8"))
+          (should= 1 (count (filter #(and (= :recall/index-unreadable (:event %))
+                                         (= :error (:level %)) (= crew (:crew %)) (:reason %))
+                                   @log/captured-logs)))))))
+
+  (it "does not replace a malformed or incomplete index on a plain crew run"
+    (let [crew "cordelia" cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
+          path (sut/index-path root crew)]
+      (write-closed! @mem crew "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (log/capture-logs
+        (doseq [content ["not edn [" "{:format :unknown :rows [] :scale 10000}" "{:format :int8-scaled :rows []}"]]
+        (fs/mkdirs @mem (sut/recall-dir root crew))
+        (fs/spit @mem path content)
+        (should= :index-unreadable (:error (sut/index-crew! @mem root crew cfg {})))
+        (should= content (fs/slurp @mem path))))))
+
+  (it "keeps a damaged published segment untouched on episode close"
+    (let [crew "cordelia" cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
+          dir (sut/recall-dir root crew)]
+      (write-closed! @mem crew "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (sut/index-episode! @mem root crew "ep1" cfg)
+      (let [manifest (fs/slurp @mem (str dir "/segments.edn"))
+            name (first (edn/read-string manifest))
+            meta-path (str dir "/" name ".edn")
+            broken (assoc (edn/read-string (fs/slurp @mem meta-path)) :format :unknown)]
+        (fs/spit @mem meta-path (pr-str broken))
+        (log/capture-logs
+          (should= :index-unreadable (:error (sut/index-episode! @mem root crew "ep1" cfg)))
+          (should= manifest (fs/slurp @mem (str dir "/segments.edn")))
+          (should= broken (edn/read-string (fs/slurp @mem meta-path)))))))
+
+  (it "refuses an orphaned vector file when the metadata is missing"
+    (let [crew "cordelia" cfg {:episodes {:embedding {:api "grover" :model "mini"}}}
+          path (sut/vectors-path root crew)]
+      (write-closed! @mem crew "ep1" [{:id "s1" :gist "wine" :text "pinot"}])
+      (fs/mkdirs @mem (sut/recall-dir root crew))
+      (fs/write-bytes @mem path (byte-array [1 2 3]))
+      (log/capture-logs
+        (should= :index-unreadable (:error (sut/index-crew! @mem root crew cfg {})))
+        (should= [1 2 3] (vec (fs/read-bytes @mem path 0 3))))))
+
+  (it "counts each word once per scene when packing lexical metadata"
+    (sut/write-index! @mem root "cordelia" []
+                      {"s1" {:tokens ["wine" "wine" "red"]}
+                       "s2" {:tokens ["wine" "grape"]}})
+    (let [meta (edn/read-string (fs/slurp @mem (sut/index-path root "cordelia")))]
+      (should= [1 1 2] (:df meta))
+      (should= ["grape" "red" "wine"] (:vocabulary meta))))
+
+  (it "packs 3000 scenes with 50 words each within ten seconds"
+    (let [words (mapv #(str "word" %) (range 50))
+          scenes (into {} (map (fn [i] [(str "s" i) {:tokens words}]) (range 3000)))
+          started (System/nanoTime)]
+      (sut/write-index! @mem root "cordelia" [] scenes)
+      (should (< (/ (- (System/nanoTime) started) 1e9) 10.0))))
 
   (it "reads nothing when the index file is absent"
     (should= [] (sut/read-index @mem root "cordelia")))
